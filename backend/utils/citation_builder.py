@@ -21,12 +21,11 @@ class Citation:
     confidence_color: str
 
 
-def logit_to_probability(logit: float) -> float:
-    """Sigmoid: converts cross-encoder logit to [0, 1] probability."""
-    try:
-        return 1.0 / (1.0 + math.exp(-logit))
-    except OverflowError:
-        return 0.0 if logit < 0 else 1.0
+def l2_to_confidence(dist: float) -> float:
+    """Converts ChromaDB L2 distance to a [0, 1] confidence probability.
+    L2 distance ranges from 0 (perfect match) to ~2 (completely dissimilar)."""
+    # Inverse map: 0.0 -> 1.0, 2.0 -> 0.0
+    return max(0.0, min(1.0, 1.0 - (dist / 2.0)))
 
 
 def label_confidence(score: float) -> tuple[str, str]:
@@ -50,14 +49,18 @@ def build_citations(
     seen: set[str] = set()
 
     for text, meta, score in zip(retrieved_docs, retrieved_metadatas, retrieved_scores):
-        conf = logit_to_probability(score)
+        conf = l2_to_confidence(score)
         if conf < confidence_threshold:
             continue
 
-        key = f"{meta.get('source_file', '')}::p{meta.get('page_num', 0)}"
-        if key in seen:
+        # Deduplicate by text content to handle DB duplicates, 
+        # but allow multiple different chunks from the same page.
+        import hashlib
+        text_hash = hashlib.md5(text.encode('utf-8')).hexdigest()
+        
+        if text_hash in seen:
             continue
-        seen.add(key)
+        seen.add(text_hash)
 
         label, color = label_confidence(conf)
         citations.append(
@@ -66,7 +69,7 @@ def build_citations(
                 source_file=meta.get("source_file", "unknown"),
                 page_num=int(meta.get("page_num", 0)),
                 bbox=meta.get("bbox", []),
-                text_snippet=text[:400],
+                text_snippet=text,
                 raw_score=score,
                 confidence=round(conf, 3),
                 confidence_label=label,

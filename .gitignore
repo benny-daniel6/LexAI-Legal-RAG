@@ -39,3 +39,11 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Scratch and test files
+test_chroma.py
+wipe_chroma.py
+
+# Generated PDFs and JSONL datasets
+data/legal_finetune.jsonl
+data/sample_*.pdf

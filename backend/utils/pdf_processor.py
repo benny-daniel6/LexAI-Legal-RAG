@@ -57,6 +57,12 @@ def _split_into_chunks(
         if end == text_len:
             break
         start = max(start + 1, end - overlap_chars)
+        
+        # Align start to the nearest space to avoid cutting mid-word
+        if 0 < start < text_len:
+            space_idx = page_text.find(" ", start)
+            if space_idx != -1 and space_idx - start < 30:
+                start = space_idx + 1
 
     return chunks
 
@@ -150,12 +156,18 @@ def render_page_with_highlights(
         text = text.strip()
         if not text:
             continue
-        search_str = text[:80]
-        areas = page.search_for(search_str)
-        for rect in areas:
-            annot = page.add_highlight_annot(rect)
-            annot.set_colors(stroke=[1.0, 0.85, 0.0])
-            annot.update()
+        # PyMuPDF search_for fails if the string contains newlines.
+        # Split by newline and highlight the first few valid lines.
+        lines = text[:400].split("\n")
+        for line in lines:
+            line = line.strip()
+            if len(line) < 15:
+                continue
+            areas = page.search_for(line)
+            for rect in areas:
+                annot = page.add_highlight_annot(rect)
+                annot.set_colors(stroke=[1.0, 0.85, 0.0])
+                annot.update()
 
     mat = fitz.Matrix(zoom, zoom)
     pix = page.get_pixmap(matrix=mat, alpha=False)
