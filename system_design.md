@@ -1,5 +1,7 @@
 # System Design & Architecture: LexAI
 
+> **Note:** This document describes the original design, which included a cross-encoder re-ranking stage. The current code uses single-stage dense retrieval (BGE embeddings + ChromaDB) with no re-ranker; re-ranking is on the roadmap. See the [README](README.md) for what is implemented today.
+
 This document provides a comprehensive technical breakdown of the hardened LexAI legal document intelligence platform.
 
 ---

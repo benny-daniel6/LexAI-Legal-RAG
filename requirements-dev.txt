@@ -1,0 +1,15 @@
+# Lightweight dependencies for the offline unit-test suite (tests/) and CI.
+# No model weights, ChromaDB, llama.cpp or network access are required:
+# chromadb is stubbed in tests/conftest.py.
+fastapi>=0.109.0
+httpx>=0.26.0
+python-multipart>=0.0.7
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+python-dotenv>=1.0.0
+loguru>=0.7.2
+numexpr>=2.9.0
+cachetools>=5.3.0
+tenacity>=8.2.0
+pymupdf>=1.23.0
+pytest>=8.0.0

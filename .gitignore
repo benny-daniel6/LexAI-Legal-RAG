@@ -6,8 +6,9 @@ __pycache__/
 .Python
 
 # Model weights
-models/
-adapters/
+# Root-level only: a bare "models/" would also ignore backend/models/ (source code)
+/models/
+/adapters/
 *.gguf
 *.bin
 *.safetensors
@@ -47,3 +48,11 @@ wipe_chroma.py
 # Generated PDFs and JSONL datasets
 data/legal_finetune.jsonl
 data/sample_*.pdf
+
+# Test / tooling caches
+.pytest_cache/
+
+# Personal interview-prep notes (not part of the project)
+prep mat/
+docs/interview_prep.md
+docs/project_presentation.md
