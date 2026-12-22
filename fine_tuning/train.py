@@ -69,6 +69,10 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
 
     print("[4/5] Configuring trainer")
     from trl import SFTConfig
+    # Compute integer warmup_steps so train.py works on both transformers 4.x and 5.x
+    # (transformers 5.x removed warmup_ratio in favor of warmup_steps).
+    steps_per_epoch = max(1, len(dataset["train"]) // (2 * 4))
+    warmup_steps = max(1, int(0.05 * steps_per_epoch * epochs))
     training_args = SFTConfig(
         output_dir=output_dir,
         num_train_epochs=epochs,
@@ -78,7 +82,7 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
         optim="paged_adamw_32bit",
         learning_rate=2e-4,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=warmup_steps,
         bf16=torch.cuda.is_bf16_supported(),
         fp16=not torch.cuda.is_bf16_supported(),
         logging_steps=10,
