@@ -99,7 +99,7 @@ def test_agent_degrades_gracefully_when_a_tool_raises():
             raise TimeoutError("upstream timed out")
 
     syn = ScriptedSynthesizer(['{"tool": "web_scraper", "input": "news"}', '{"tool": "none"}'])
-    agent = AgenticRAG(FakeVectorStore(), syn)
+    agent = AgenticRAG(FakeVectorStore(), syn, airgap_mode=False, enable_web_search=True)
     agent.tools["web_scraper"] = ExplodingTool()
 
     resp = run(agent.query("Any news about the Contract Act?"))
@@ -172,3 +172,34 @@ def test_cache_evicts_least_recently_used_entry():
     assert "question one?_None" in keys
     assert "question three?_None" in keys
     assert "question two?_None" not in keys
+
+
+# ── Air-gap enforcement & hybrid isolation ────────────────────────────────────
+
+def test_airgap_mode_excludes_web_scraper_from_tools_and_prompt():
+    syn = ScriptedSynthesizer(['{"tool": "web_scraper", "input": "leak"}', '{"tool": "none"}'])
+    agent = AgenticRAG(FakeVectorStore(), syn, airgap_mode=True, enable_web_search=True)
+
+    assert "web_scraper" not in agent.tools
+    resp = run(agent.query("Search confidential NDA on the web"))
+    assert "web_scraper" not in syn.raw_prompts[0]
+    assert resp.warning == "Tool iterations: 0"
+
+
+def test_airgap_mode_rejects_opt_in_web_flag():
+    agent = AgenticRAG(FakeVectorStore(), ScriptedSynthesizer([]), airgap_mode=True)
+    with pytest.raises(PermissionError):
+        run(agent.query("query", allow_web_search=True))
+
+
+def test_hybrid_cache_key_isolated_from_offline_key():
+    syn = ScriptedSynthesizer(['{"tool": "none"}'] * 4)
+    agent = AgenticRAG(FakeVectorStore(), syn, airgap_mode=False, enable_web_search=False)
+    from backend.models.tools import WebScraperTool
+    agent.tools["web_scraper"] = WebScraperTool(airgap_mode=False)
+
+    run(agent.query("Same question?", allow_web_search=False))
+    run(agent.query("Same question?", allow_web_search=True))
+    assert len(syn.generate_calls) == 2
+    assert "Same question?_None" in agent.cache
+    assert "Same question?_None_web" in agent.cache

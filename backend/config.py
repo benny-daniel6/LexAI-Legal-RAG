@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +8,12 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
+    # Privacy / Air-Gap Mode
+    # When True (default), outbound LLM backends (Gemini) and web_scraper are hard-disabled.
+    airgap_mode: bool = True
+    # Opt-in hybrid mode for non-sensitive queries (ignored/rejected with 403 when airgap_mode=True).
+    enable_web_search: bool = False
 
     # LLM
     model_path: str = "./models/gemma-2-2b-it-Q4_K_M.gguf"
@@ -16,7 +23,7 @@ class Settings(BaseSettings):
     model_threads: int = 8
     max_answer_tokens: int = 512
 
-    # Gemini fallback
+    # Gemini fallback (blocked when airgap_mode=True)
     gemini_api_key: str = ""
     gemini_model: str = "gemini-1.5-flash"
 
@@ -28,8 +35,11 @@ class Settings(BaseSettings):
     chroma_host: str = "localhost"
     chroma_port: int = 8002
 
-    # Embedding
+    # Embedding & Reranking
     embedding_model: str = "BAAI/bge-small-en-v1.5"
+    enable_reranker: bool = False
+    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    retrieval_candidates: int = 20
 
     # FastAPI
     api_host: str = "0.0.0.0"
@@ -38,6 +48,19 @@ class Settings(BaseSettings):
     # RAG
     top_k_retrieval: int = 6
     confidence_threshold: float = 0.45
+
+    @model_validator(mode="after")
+    def _enforce_airgap(self) -> "Settings":
+        if self.airgap_mode and self.llm_backend.lower() != "local":
+            raise ValueError(
+                f"AIRGAP_MODE=true forbids outbound llm_backend='{self.llm_backend}'. "
+                "Use llm_backend='local' or set AIRGAP_MODE=false."
+            )
+        return self
+
+    @property
+    def effective_web_search_enabled(self) -> bool:
+        return (not self.airgap_mode) and self.enable_web_search
 
     @property
     def uploads_dir(self) -> Path:

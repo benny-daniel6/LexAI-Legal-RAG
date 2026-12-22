@@ -28,6 +28,7 @@ class QueryRequest(BaseModel):
     doc_id: str | None = None
     top_k: int = Field(default=6, ge=1, le=20)
     confidence_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    allow_web_search: bool = False  # Opt-in hybrid mode; rejected with 403 when AIRGAP_MODE=true
 
 
 class CitationOut(BaseModel):
@@ -68,11 +69,21 @@ async def run_query(
     req: QueryRequest,
     engine: AgenticRAG = Depends(_get_engine),
 ):
+    cfg = get_settings()
+    if req.allow_web_search and cfg.airgap_mode:
+        raise HTTPException(
+            status_code=403,
+            detail="Web search is disabled because AIRGAP_MODE=true. Restart with AIRGAP_MODE=false and ENABLE_WEB_SEARCH=true for opt-in hybrid queries.",
+        )
+    kwargs = {}
+    if req.allow_web_search:
+        kwargs["allow_web_search"] = True
     result: RAGResponse = await engine.query(
         question=req.question,
         doc_id=req.doc_id,
         top_k=req.top_k,
         confidence_threshold=req.confidence_threshold,
+        **kwargs,
     )
     return QueryResponse(
         question=result.question,
@@ -116,11 +127,14 @@ async def semantic_search(
 @router.get("/health")
 def health():
     from backend.main import app
+    cfg = get_settings()
     syn = app.state.synthesizer
     return {
         "status": "ok",
         "llm_ready": syn.is_ready,
         "llm_backend": syn._backend,
+        "airgap_mode": cfg.airgap_mode,
+        "web_search_enabled": cfg.effective_web_search_enabled,
     }
 
 

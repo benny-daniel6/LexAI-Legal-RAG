@@ -35,6 +35,10 @@ services:
       - CHROMA_PORT=8000
       - LLM_API_URL=http://llama-cpp:8080/v1
       - LLM_BACKEND=local
+      - AIRGAP_MODE=true
+      - ENABLE_WEB_SEARCH=false
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
     restart: unless-stopped
     # If using GPU, uncomment the following section (requires Docker Compose v1.28+)
     # deploy:

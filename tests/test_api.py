@@ -65,7 +65,19 @@ def test_root_health(client):
 
 def test_query_health_reports_backend(client):
     r = client.get("/api/query/health")
-    assert r.json() == {"status": "ok", "llm_ready": True, "llm_backend": "local"}
+    assert r.json() == {
+        "status": "ok",
+        "llm_ready": True,
+        "llm_backend": "local",
+        "airgap_mode": True,
+        "web_search_enabled": False,
+    }
+
+
+def test_query_blocks_web_search_in_airgap_mode(client):
+    r = client.post("/api/query/", json={"question": "Search NDA online?", "allow_web_search": True})
+    assert r.status_code == 403
+    assert "AIRGAP_MODE=true" in r.json()["detail"]
 
 
 def test_query_returns_answer_and_citations(client):

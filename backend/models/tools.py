@@ -24,8 +24,13 @@ class WebScraperTool:
     name = "web_scraper"
     description = "Useful for answering questions about current events, news, or real-time information not in the database. Input should be a search query."
 
+    def __init__(self, airgap_mode: bool = False):
+        self._airgap_mode = airgap_mode
+
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
     async def run(self, query: str) -> str:
+        if self._airgap_mode:
+            raise RuntimeError("WebScraperTool is hard-disabled in AIRGAP_MODE.")
         try:
             from duckduckgo_search import AsyncDDGS
             async with AsyncDDGS() as ddgs:

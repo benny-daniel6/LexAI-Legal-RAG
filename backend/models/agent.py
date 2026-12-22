@@ -22,13 +22,17 @@ from backend.models.synthesizer import Synthesizer
 from backend.models.vector_store import VectorStore
 from backend.models.tools import CalculatorTool, WebScraperTool, VectorSearchTool
 
-ROUTER_PROMPT = """\
+ROUTER_TOOL_LINES = {
+    "calculator": '- calculator: evaluates math expressions. Input should be a math expression (e.g. "250 * 45 / 3.14").',
+    "web_scraper": "- web_scraper: searches the web for current events, news, or general info. Input should be a search query.",
+    "vector_search": "- vector_search: searches internal legal contracts and uploaded documents. Input should be a search query.",
+    "none": "- none: if you have enough information to answer the question, or no tool is needed.",
+}
+
+ROUTER_PROMPT_TEMPLATE = """\
 You are an intelligent routing assistant. Decide which tool to use to answer the user's question.
 Tools available:
-- calculator: evaluates math expressions. Input should be a math expression (e.g. "250 * 45 / 3.14").
-- web_scraper: searches the web for current events, news, or general info. Input should be a search query.
-- vector_search: searches internal legal contracts and uploaded documents. Input should be a search query.
-- none: if you have enough information to answer the question, or no tool is needed.
+{tool_list}
 
 User Query: {query}
 
@@ -38,6 +42,18 @@ Previous Actions and Observations (if any):
 Output ONLY a valid JSON object in the exact following format, without markdown formatting or code blocks:
 {{"tool": "tool_name", "input": "input for tool"}}
 """
+
+
+def build_router_prompt(query: str, history: str, allow_web_search: bool = False) -> str:
+    keys = ["calculator", "vector_search", "none"]
+    if allow_web_search:
+        keys.insert(1, "web_scraper")
+    tool_list = "\n".join(ROUTER_TOOL_LINES[k] for k in keys)
+    return ROUTER_PROMPT_TEMPLATE.format(tool_list=tool_list, query=query, history=history)
+
+
+# Backwards-compatible constant for callers referencing ROUTER_PROMPT
+ROUTER_PROMPT = ROUTER_PROMPT_TEMPLATE.replace("{tool_list}", "\n".join(ROUTER_TOOL_LINES.values()))
 
 MAX_ITERATIONS = 2
 
@@ -123,14 +139,19 @@ class AgenticRAG:
         cache_maxsize: int = 100,
         cache_ttl: float = 3600,
         cache_timer=time.monotonic,
+        airgap_mode: bool = True,
+        enable_web_search: bool = False,
     ):
         self._vs = vector_store
         self._syn = synthesizer
+        self.airgap_mode = airgap_mode
+        self.enable_web_search = enable_web_search and (not airgap_mode)
         self.tools = {
             "calculator": CalculatorTool(),
-            "web_scraper": WebScraperTool(),
             "vector_search": VectorSearchTool(self._vs),
         }
+        if self.enable_web_search:
+            self.tools["web_scraper"] = WebScraperTool(airgap_mode=False)
         # LRU query caching to prevent redundant LLM calls
         self.cache = cachetools.TTLCache(maxsize=cache_maxsize, ttl=cache_ttl, timer=cache_timer)
 
@@ -141,20 +162,32 @@ class AgenticRAG:
         top_k: int = 6,
         confidence_threshold: float = 0.45,
         on_step=None,
+        allow_web_search: bool = False,
     ) -> RAGResponse:
-        
+        if allow_web_search and self.airgap_mode:
+            raise PermissionError("Web search is hard-disabled in AIRGAP_MODE.")
+
+        effective_web = bool(allow_web_search and not self.airgap_mode and "web_scraper" in self.tools)
+        if self.enable_web_search and not allow_web_search and "web_scraper" in self.tools:
+            # Server started in hybrid mode (non-airgapped); allow web search by default when registered
+            effective_web = True
+        active_tools = {
+            k: v for k, v in self.tools.items()
+            if k != "web_scraper" or effective_web
+        }
+
         trace = AgentTrace(trace_id=uuid.uuid4().hex[:12], question=question)
         query_start = time.perf_counter()
 
-        # Query caching
-        cache_key = f"{question}_{doc_id}"
+        # Cache isolation: keep base key format for offline queries; suffix hybrid queries
+        cache_key = f"{question}_{doc_id}_web" if effective_web else f"{question}_{doc_id}"
         if cache_key in self.cache:
             trace.cache_hit = True
             trace.total_latency_ms = (time.perf_counter() - query_start) * 1000
             logger.info(f"[TRACE:{trace.trace_id}] Cache HIT | {trace.total_latency_ms:.1f}ms")
             return self.cache[cache_key]
 
-        logger.info(f"[TRACE:{trace.trace_id}] Agent routing query: {question[:80]}")
+        logger.info(f"[TRACE:{trace.trace_id}] Agent routing query (airgap={self.airgap_mode}, web={effective_web}): {question[:80]}")
         
         # Scope vector searches to the user's selected document
         vs_tool = self.tools.get("vector_search")
@@ -173,7 +206,7 @@ class AgenticRAG:
                 await on_step({"type": "routing", "iteration": i + 1, "message": f"Reasoning — choosing tool (step {i+1}/{max_iterations})..."})
             step_start = time.perf_counter()
             history_str = "\n".join(context_history) if context_history else "None"
-            router_prompt = ROUTER_PROMPT.format(query=question, history=history_str)
+            router_prompt = build_router_prompt(question, history_str, allow_web_search=effective_web)
             route_response = await self._syn.generate_raw(router_prompt, json_mode=True)
             routing_ms = (time.perf_counter() - step_start) * 1000
             
@@ -182,10 +215,10 @@ class AgenticRAG:
             trace.add_step("routing", tool=tool_name, input_text=tool_input, output_text=route_response, latency_ms=routing_ms)
             logger.info(f"[TRACE:{trace.trace_id}] Iteration {i+1}: routed to '{tool_name}' ({routing_ms:.0f}ms)")
             
-            if tool_name == "none" or tool_name not in self.tools:
+            if tool_name == "none" or tool_name not in active_tools:
                 break
                 
-            tool = self.tools[tool_name]
+            tool = active_tools[tool_name]
             tool_labels = {"vector_search": "Searching documents", "web_scraper": "Scraping the web", "calculator": "Evaluating expression"}
             if on_step:
                 await on_step({"type": "tool", "tool": tool_name, "message": f"{tool_labels.get(tool_name, 'Running tool')} — {tool_input[:60]}..."})

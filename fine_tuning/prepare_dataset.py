@@ -1,30 +1,21 @@
 """
 Downloads CUAD (Contract Understanding Atticus Dataset) from HuggingFace,
-converts to Gemma instruction-tuning format, saves as JSONL.
+correctly pairs each row's actual question/clause with its ground-truth answer span,
+and splits BY CONTRACT (title) so train and held-out test have ZERO contract leakage.
+
+Outputs:
+  - data/cuad_train.jsonl     (Gemma instruction-tuning JSONL with {"text": ...})
+  - data/cuad_test_200.jsonl  (held-out evaluation split with {"id", "title", "clause_type", "instruction", "context", "reference"})
 
 Usage:
-    python fine_tuning/prepare_dataset.py --output data/legal_finetune.jsonl
+    python fine_tuning/prepare_dataset.py --train-out data/cuad_train.jsonl --test-out data/cuad_test_200.jsonl --test-size 200
 """
 import argparse
 import json
 import random
+import re
+from collections import defaultdict
 from pathlib import Path
-
-
-LEGAL_CLAUSE_PROMPTS = {
-    "Parties":              "Identify all parties to this contract.",
-    "Agreement Date":       "What is the effective date of this agreement?",
-    "Expiration Date":      "When does this contract expire or terminate?",
-    "Renewal Term":         "Describe the renewal or extension terms.",
-    "Governing Law":        "Which governing law and jurisdiction applies?",
-    "Indemnification":      "Extract the indemnification clause in full.",
-    "Limitation of Liability": "What are the limitations of liability stated?",
-    "IP Ownership":         "Who owns the intellectual property created under this agreement?",
-    "Non-Compete":          "Describe any non-compete or exclusivity restrictions.",
-    "Termination for Cause": "Under what conditions may this agreement be terminated for cause?",
-    "Confidentiality":      "What are the confidentiality obligations of each party?",
-    "Warranty":             "What warranties are provided and by whom?",
-}
 
 GEMMA_TEMPLATE = """\
 <start_of_turn>user
@@ -37,11 +28,19 @@ CONTRACT EXCERPT:
 {answer}
 <end_of_turn>"""
 
+NO_ANSWER_TEXT = "This clause is not explicitly addressed in the provided excerpt."
+
+
+def _extract_clause_type(question: str) -> str:
+    """Extract the CUAD category name from questions like: Highlight the parts related to \"Parties\"..."""
+    m = re.search(r'"([^"]+)"', question or "")
+    return m.group(1) if m else "General"
+
 
 def format_example(instruction: str, context: str, answer: str) -> dict:
     return {
         "text": GEMMA_TEMPLATE.format(
-            instruction=instruction,
+            instruction=instruction.strip(),
             context=context.strip()[:2000],
             answer=answer.strip(),
         )
@@ -49,79 +48,115 @@ def format_example(instruction: str, context: str, answer: str) -> dict:
 
 
 def load_cuad(split: str = "train"):
-    try:
-        from datasets import load_dataset
-        return load_dataset("cuad", split=split, trust_remote_code=True)
-    except Exception as e:
-        print(f"Could not load CUAD dataset: {e}")
-        return None
+    from datasets import load_dataset
+    # Prefer the standard parquet-compatible CUAD mirror if trust_remote_code script is disabled
+    for repo in ("theatticusproject/cuad-qa", "cuad"):
+        try:
+            return load_dataset(repo, split=split)
+        except Exception:
+            try:
+                return load_dataset(repo, split=split, trust_remote_code=True)
+            except Exception as e:
+                print(f"Could not load '{repo}' ({split}): {e}")
+    return None
 
 
-def build_dataset(output_path: str, max_samples: int = 5000):
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def build_dataset(
+    train_out: str,
+    test_out: str,
+    max_train: int = 4000,
+    test_size: int = 200,
+    test_contract_ratio: float = 0.2,
+    seed: int = 42,
+):
+    rng = random.Random(seed)
+    train_path = Path(train_out)
+    test_path = Path(test_out)
+    train_path.parent.mkdir(parents=True, exist_ok=True)
+    test_path.parent.mkdir(parents=True, exist_ok=True)
 
     print("Loading CUAD dataset...")
-    dataset = load_cuad("train")
+    ds = load_cuad("train")
+    if ds is None:
+        raise RuntimeError("Failed to load CUAD from HuggingFace. Check network access / datasets version.")
 
-    if dataset is None:
-        print("Dataset unavailable. Generating synthetic samples instead.")
-        _write_synthetic(output_path)
-        return
-
-    examples = []
-    for row in dataset:
-        context = row.get("context", "")
-        if not context:
+    by_contract: dict[str, list[dict]] = defaultdict(list)
+    for row in ds:
+        context = (row.get("context") or "").strip()
+        question = (row.get("question") or "").strip()
+        title = (row.get("title") or row.get("id", "unknown")).strip()
+        answers = (row.get("answers") or {}).get("text", [])
+        if not context or not question:
             continue
-        for clause_type, prompt in LEGAL_CLAUSE_PROMPTS.items():
-            answers = row.get("answers", {}).get("text", [])
-            if answers:
-                answer = answers[0]
-            else:
-                answer = f"This clause type ({clause_type}) is not explicitly addressed in the provided excerpt."
-            examples.append(format_example(prompt, context, answer))
-        if len(examples) >= max_samples:
-            break
+        clause_type = _extract_clause_type(question)
+        answer = answers[0].strip() if answers else NO_ANSWER_TEXT
+        by_contract[title].append({
+            "id": str(row.get("id", f"{title}_{len(by_contract[title])}")),
+            "title": title,
+            "clause_type": clause_type,
+            "instruction": question,
+            "context": context[:2000],
+            "reference": answer,
+            "has_answer": bool(answers),
+        })
 
-    random.shuffle(examples)
-    with open(output_path, "w", encoding="utf-8") as f:
-        for ex in examples:
-            f.write(json.dumps(ex) + "\n")
+    contracts = sorted(by_contract.keys())
+    rng.shuffle(contracts)
+    n_test_contracts = max(1, int(len(contracts) * test_contract_ratio))
+    test_contracts = set(contracts[:n_test_contracts])
+    train_contracts = set(contracts[n_test_contracts:])
 
-    print(f"Saved {len(examples)} examples to {output_path}")
+    train_rows = [r for t in train_contracts for r in by_contract[t]]
+    test_pool = [r for t in test_contracts for r in by_contract[t]]
 
+    # Balance answerable vs unanswerable in train (avoid model collapsing to "not addressed")
+    train_pos = [r for r in train_rows if r["has_answer"]]
+    train_neg = [r for r in train_rows if not r["has_answer"]]
+    rng.shuffle(train_pos)
+    rng.shuffle(train_neg)
+    target_neg = min(len(train_neg), max(1, len(train_pos) // 3))
+    train_selected = train_pos[: max_train - target_neg] + train_neg[:target_neg]
+    rng.shuffle(train_selected)
 
-def _write_synthetic(output_path: Path):
-    """Minimal synthetic fallback so training can still run."""
-    synthetic = [
-        format_example(
-            "Identify all parties to this contract.",
-            "This Agreement is entered into as of January 1, 2024, between Acme Corp ('Company') "
-            "and John Doe ('Consultant').",
-            "The parties to this contract are: (1) Acme Corp, referred to as 'Company', and "
-            "(2) John Doe, referred to as 'Consultant'.",
-        ),
-        format_example(
-            "Extract the indemnification clause in full.",
-            "Each party shall indemnify, defend, and hold harmless the other party from any claims, "
-            "damages, losses, and expenses arising out of or relating to such party's breach of "
-            "this Agreement.",
-            "Indemnification Clause: Each party agrees to indemnify, defend, and hold harmless the "
-            "other party and its affiliates from any third-party claims, damages, losses, and "
-            "reasonable legal expenses arising from: (a) breach of this Agreement; (b) gross "
-            "negligence or willful misconduct.",
-        ),
-    ]
-    with open(output_path, "w", encoding="utf-8") as f:
-        for ex in synthetic:
-            f.write(json.dumps(ex) + "\n")
-    print(f"Wrote {len(synthetic)} synthetic samples to {output_path}")
+    # Stratified sample of answerable held-out clauses across clause types for EM/F1/ROUGE-L eval
+    test_pos_by_type: dict[str, list[dict]] = defaultdict(list)
+    for r in test_pool:
+        if r["has_answer"]:
+            test_pos_by_type[r["clause_type"]].append(r)
+    for items in test_pos_by_type.values():
+        rng.shuffle(items)
+
+    test_selected: list[dict] = []
+    types = sorted(test_pos_by_type.keys())
+    idx = 0
+    while len(test_selected) < test_size and types:
+        ctype = types[idx % len(types)]
+        if test_pos_by_type[ctype]:
+            test_selected.append(test_pos_by_type[ctype].pop())
+            idx += 1
+        else:
+            types.remove(ctype)
+
+    with open(train_path, "w", encoding="utf-8") as f:
+        for r in train_selected:
+            f.write(json.dumps(format_example(r["instruction"], r["context"], r["reference"])) + "\n")
+
+    with open(test_path, "w", encoding="utf-8") as f:
+        for r in test_selected:
+            f.write(json.dumps(r) + "\n")
+
+    print(
+        f"Saved {len(train_selected)} train examples ({len(train_contracts)} contracts) -> {train_path}\n"
+        f"Saved {len(test_selected)} held-out test clauses ({len(test_contracts)} disjoint contracts) -> {test_path}"
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", default="data/legal_finetune.jsonl")
-    parser.add_argument("--max_samples", type=int, default=5000)
+    parser.add_argument("--train-out", "--output", dest="train_out", default="data/cuad_train.jsonl")
+    parser.add_argument("--test-out", default="data/cuad_test_200.jsonl")
+    parser.add_argument("--max-train", type=int, default=4000)
+    parser.add_argument("--test-size", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    build_dataset(args.output, args.max_samples)
+    build_dataset(args.train_out, args.test_out, args.max_train, args.test_size, seed=args.seed)

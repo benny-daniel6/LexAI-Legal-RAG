@@ -25,10 +25,11 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
     BASE_MODEL = "google/gemma-2-2b-it"
     print(f"[1/5] Loading base model: {BASE_MODEL}")
 
+    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=compute_dtype,
         bnb_4bit_use_double_quant=True,
     )
 
@@ -67,7 +68,8 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
     dataset = dataset.train_test_split(test_size=0.1, seed=42)
 
     print("[4/5] Configuring trainer")
-    training_args = TrainingArguments(
+    from trl import SFTConfig
+    training_args = SFTConfig(
         output_dir=output_dir,
         num_train_epochs=epochs,
         per_device_train_batch_size=2,
@@ -80,22 +82,22 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
         bf16=torch.cuda.is_bf16_supported(),
         fp16=not torch.cuda.is_bf16_supported(),
         logging_steps=10,
-        evaluation_strategy="epoch",
+        eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
         report_to="none",
         push_to_hub=False,
+        dataset_text_field="text",
+        max_length=2048,
+        packing=False,
     )
 
     trainer = SFTTrainer(
         model=model,
         train_dataset=dataset["train"],
         eval_dataset=dataset["test"],
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         args=training_args,
-        dataset_text_field="text",
-        max_seq_length=2048,
-        packing=False,
     )
 
     print("[5/5] Training")
