@@ -48,17 +48,64 @@ def format_example(instruction: str, context: str, answer: str) -> dict:
 
 
 def load_cuad(split: str = "train"):
-    from datasets import load_dataset
-    # Prefer the standard parquet-compatible CUAD mirror if trust_remote_code script is disabled
-    for repo in ("theatticusproject/cuad-qa", "cuad"):
+    """Download CUAD directly as SQuAD-style JSON (works with datasets v4+, which dropped .py scripts)."""
+    import io
+    import urllib.request
+    import zipfile
+
+    urls = [
+        "https://github.com/TheAtticusProject/cuad/raw/main/data.zip",
+        "https://zenodo.org/record/4595826/files/CUAD_v1.zip",
+    ]
+    raw_bytes = None
+    for url in urls:
         try:
-            return load_dataset(repo, split=split)
-        except Exception:
-            try:
-                return load_dataset(repo, split=split, trust_remote_code=True)
-            except Exception as e:
-                print(f"Could not load '{repo}' ({split}): {e}")
-    return None
+            print(f"Downloading CUAD archive from {url} ...")
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                raw_bytes = resp.read()
+            break
+        except Exception as e:
+            print(f"Download failed from {url}: {e}")
+    if raw_bytes is None:
+        return None
+
+    target_names = (
+        ("train_separate_questions.json", "CUAD_v1.json", "cuadv1.json")
+        if split == "train"
+        else ("test.json",)
+    )
+    rows: list[dict] = []
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        chosen = None
+        for name in zf.namelist():
+            base = Path(name).name.lower()
+            if any(base == t.lower() for t in target_names):
+                chosen = name
+                break
+        if not chosen:
+            print(f"Could not find CUAD JSON inside archive. Entries: {zf.namelist()[:15]}")
+            return None
+        print(f"Parsing {chosen} ...")
+        payload = json.loads(zf.read(chosen).decode("utf-8"))
+
+    for article in payload.get("data", []):
+        title = article.get("title", "unknown")
+        for para in article.get("paragraphs", []):
+            context = para.get("context", "")
+            for qa in para.get("qas", []):
+                ans_list = qa.get("answers", []) or []
+                rows.append({
+                    "id": qa.get("id", ""),
+                    "title": title,
+                    "context": context,
+                    "question": qa.get("question", ""),
+                    "answers": {
+                        "text": [a.get("text", "") for a in ans_list if a.get("text")],
+                        "answer_start": [a.get("answer_start", 0) for a in ans_list if a.get("text")],
+                    },
+                })
+    print(f"Loaded {len(rows)} QA rows from {chosen}")
+    return rows
 
 
 def build_dataset(
