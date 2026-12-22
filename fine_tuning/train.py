@@ -25,7 +25,11 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
     BASE_MODEL = "google/gemma-2-2b-it"
     print(f"[1/5] Loading base model: {BASE_MODEL}")
 
-    compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    # NOTE: torch.cuda.is_bf16_supported() can return True on T4 (sm_75) via emulation,
+    # which then crashes trl's chunked_logprob addmm(bf16 -> fp32) kernel. Gate on sm >= 8.
+    use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    print(f"Using compute_dtype={compute_dtype} (bf16={use_bf16}, fp16={not use_bf16})")
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
@@ -42,6 +46,7 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
     model = AutoModelForCausalLM.from_pretrained(
         BASE_MODEL,
         quantization_config=bnb_config,
+        torch_dtype=compute_dtype,
         device_map="auto",
         token=hf_token,
         trust_remote_code=True,
@@ -61,6 +66,11 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_config)
+    # Cast any leftover bf16 weights (e.g. Gemma embed_tokens/lm_head) on pre-Ampere GPUs (T4)
+    if not use_bf16:
+        for param in model.parameters():
+            if param.dtype == torch.bfloat16:
+                param.data = param.data.to(torch.float32 if param.requires_grad else torch.float16)
     model.print_trainable_parameters()
 
     print("[3/5] Loading dataset")
@@ -83,8 +93,8 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
         learning_rate=2e-4,
         lr_scheduler_type="cosine",
         warmup_steps=warmup_steps,
-        bf16=torch.cuda.is_bf16_supported(),
-        fp16=not torch.cuda.is_bf16_supported(),
+        bf16=use_bf16,
+        fp16=not use_bf16,
         logging_steps=10,
         eval_strategy="epoch",
         save_strategy="epoch",
