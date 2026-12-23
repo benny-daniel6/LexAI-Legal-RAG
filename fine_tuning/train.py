@@ -10,7 +10,15 @@ import os
 from pathlib import Path
 
 
-def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
+def train(
+    dataset_path: str,
+    output_dir: str,
+    epochs: int,
+    hf_token: str,
+    batch_size: int = 2,
+    grad_accum: int = 4,
+    max_length: int = 1024,
+):
     import torch
     from datasets import load_dataset
     from transformers import (
@@ -81,14 +89,14 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
     from trl import SFTConfig
     # Compute integer warmup_steps so train.py works on both transformers 4.x and 5.x
     # (transformers 5.x removed warmup_ratio in favor of warmup_steps).
-    steps_per_epoch = max(1, len(dataset["train"]) // (2 * 4))
+    steps_per_epoch = max(1, len(dataset["train"]) // (batch_size * grad_accum))
     warmup_steps = max(1, int(0.05 * steps_per_epoch * epochs))
     training_args = SFTConfig(
         output_dir=output_dir,
         num_train_epochs=epochs,
-        per_device_train_batch_size=2,
-        per_device_eval_batch_size=2,
-        gradient_accumulation_steps=4,
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
         optim="paged_adamw_32bit",
         learning_rate=2e-4,
         lr_scheduler_type="cosine",
@@ -102,7 +110,7 @@ def train(dataset_path: str, output_dir: str, epochs: int, hf_token: str):
         report_to="none",
         push_to_hub=False,
         dataset_text_field="text",
-        max_length=2048,
+        max_length=max_length,
         packing=False,
     )
 
@@ -127,8 +135,19 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="data/legal_finetune.jsonl")
     parser.add_argument("--output_dir", default="adapters/legal_gemma2")
     parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch_size", type=int, default=2)
+    parser.add_argument("--grad_accum", type=int, default=4)
+    parser.add_argument("--max_length", type=int, default=1024)
     parser.add_argument("--hf_token", default=os.getenv("HF_TOKEN", ""))
     args = parser.parse_args()
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-    train(args.dataset, args.output_dir, args.epochs, args.hf_token)
+    train(
+        args.dataset,
+        args.output_dir,
+        args.epochs,
+        args.hf_token,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        max_length=args.max_length,
+    )
