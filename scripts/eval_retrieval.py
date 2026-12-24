@@ -61,7 +61,14 @@ def _pct(values: list[float], p: float) -> float:
     return round(s[min(len(s) - 1, int(len(s) * p))], 2)
 
 
-def evaluate_mode(collection, queries: list[dict], reranker, candidates: int, top_k: int) -> dict:
+def evaluate_mode(
+    collection,
+    queries: list[dict],
+    reranker,
+    candidates: int,
+    top_k: int,
+    scoped: bool = False,
+) -> dict:
     hits = 0
     mrrs = []
     lats_ms = []
@@ -69,11 +76,20 @@ def evaluate_mode(collection, queries: list[dict], reranker, candidates: int, to
     for q in queries:
         ref = q["reference"].lower().strip()
         ref_probe = ref[:60]
-        # Clean CUAD question into a concise retrieval query if possible
-        q_text = q["instruction"]
+        # Clean CUAD question into a concise retrieval query
+        q_text = q.get("clause_type") or q["instruction"]
+        if q.get("clause_type") and q["clause_type"] != "General":
+            q_text = f"{q['clause_type']}: {q['instruction']}"
+        where = {"title": q["title"]} if scoped else None
+
         t0 = time.perf_counter()
         n_fetch = candidates if reranker is not None else top_k
-        res = collection.query(query_texts=[q_text], n_results=n_fetch, include=["documents", "metadatas"])
+        res = collection.query(
+            query_texts=[q_text],
+            n_results=n_fetch,
+            where=where,
+            include=["documents", "metadatas"],
+        )
         docs = res["documents"][0]
         metas = res["metadatas"][0]
         if reranker is not None and len(docs) > 1:
@@ -97,6 +113,7 @@ def evaluate_mode(collection, queries: list[dict], reranker, candidates: int, to
 
     n = max(1, len(queries))
     return {
+        "mode": "doc_scoped" if scoped else "corpus_wide",
         "queries_scored": len(queries),
         "recall_at_5_pct": round(hits / n * 100.0, 2),
         "mrr_at_5": round(statistics.mean(mrrs), 4),
@@ -148,14 +165,23 @@ def main():
         col.add(ids=ids[i : i + 100], documents=docs[i : i + 100], metadatas=metas[i : i + 100])
 
     print(f"Indexed {len(ids)} legal chunks across {len(contracts)} contracts.")
-    dense = evaluate_mode(col, scorable, reranker=None, candidates=args.candidates, top_k=args.top_k)
-    print(f"Dense-only:     Recall@5={dense['recall_at_5_pct']}% | MRR@5={dense['mrr_at_5']} | p95={dense['p95_ms']}ms")
+    import torch
+    rerank_device = "cuda" if torch.cuda.is_available() else "cpu"
+    reranker = CrossEncoder(args.reranker_model, device=rerank_device)
+    print(f"Loaded CrossEncoder '{args.reranker_model}' on device={rerank_device}")
 
-    reranker = CrossEncoder(args.reranker_model)
-    reranked = evaluate_mode(col, scorable, reranker=reranker, candidates=args.candidates, top_k=args.top_k)
-    print(f"Dense+Reranker: Recall@5={reranked['recall_at_5_pct']}% | MRR@5={reranked['mrr_at_5']} | p95={reranked['p95_ms']}ms")
+    # 1. Document-scoped (matches LexAI's real doc_id-filtered RAG workflow)
+    scoped_dense = evaluate_mode(col, scorable, reranker=None, candidates=args.candidates, top_k=args.top_k, scoped=True)
+    scoped_rerank = evaluate_mode(col, scorable, reranker=reranker, candidates=args.candidates, top_k=args.top_k, scoped=True)
+    print(f"[Doc-Scoped]  Dense-only:     Recall@5={scoped_dense['recall_at_5_pct']}% | MRR@5={scoped_dense['mrr_at_5']} | p95={scoped_dense['p95_ms']}ms")
+    print(f"[Doc-Scoped]  Dense+Reranker: Recall@5={scoped_rerank['recall_at_5_pct']}% | MRR@5={scoped_rerank['mrr_at_5']} | p95={scoped_rerank['p95_ms']}ms")
 
-    # Also measure scoped (per-contract doc_id) retrieval if caller wants real LexAI UX metric
+    # 2. Unscoped corpus-wide (stress test across all contracts simultaneously)
+    dense = evaluate_mode(col, scorable, reranker=None, candidates=args.candidates, top_k=args.top_k, scoped=False)
+    reranked = evaluate_mode(col, scorable, reranker=reranker, candidates=args.candidates, top_k=args.top_k, scoped=False)
+    print(f"[Corpus-Wide] Dense-only:     Recall@5={dense['recall_at_5_pct']}% | MRR@5={dense['mrr_at_5']} | p95={dense['p95_ms']}ms")
+    print(f"[Corpus-Wide] Dense+Reranker: Recall@5={reranked['recall_at_5_pct']}% | MRR@5={reranked['mrr_at_5']} | p95={reranked['p95_ms']}ms")
+
     report = {
         "corpus": {
             "contracts": len(contracts),
@@ -163,12 +189,23 @@ def main():
             "total_test_rows": len(rows),
             "scorable_queries": len(scorable),
         },
-        "models": {"embedding": args.embed_model, "reranker": args.reranker_model, "candidates": args.candidates},
-        "dense_only": dense,
-        "dense_plus_reranker": reranked,
+        "models": {
+            "embedding": args.embed_model,
+            "reranker": args.reranker_model,
+            "reranker_device": rerank_device,
+            "candidates": args.candidates,
+        },
+        "doc_scoped": {
+            "dense_only": scoped_dense,
+            "dense_plus_reranker": scoped_rerank,
+        },
+        "corpus_wide": {
+            "dense_only": dense,
+            "dense_plus_reranker": reranked,
+        },
         "resume_line": (
-            f"Recall@5 of {reranked['recall_at_5_pct']}% (up from {dense['recall_at_5_pct']}% dense-only) "
-            f"and p95 latency of {reranked['p95_ms']} ms across {len(ids)} indexed legal chunks ({len(contracts)} contracts)."
+            f"Doc-scoped Recall@5 of {scoped_rerank['recall_at_5_pct']}% (up from {scoped_dense['recall_at_5_pct']}% dense-only) "
+            f"and p95 latency of {scoped_rerank['p95_ms']} ms ({rerank_device}) across {len(ids)} indexed legal chunks ({len(contracts)} contracts)."
         ),
     }
     out_path = Path(args.out)
